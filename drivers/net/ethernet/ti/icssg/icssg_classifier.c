@@ -27,7 +27,7 @@
 #define FT1_DA0_MASK	0x8
 #define FT1_DA1_MASK	0xc
 
-#define FT1_N_REG(slize, n, reg)	\
+#define FT1_N_REG(slice, n, reg)	\
 	(offs[slice].ft1_slot_base + FT1_SLOT_SIZE * (n) + (reg))
 
 #define FT1_LEN_MASK		GENMASK(19, 16)
@@ -62,7 +62,7 @@ enum ft1_cfg_type {
 #define FT3_T			0x18
 #define FT3_T_MASK		0x1c
 
-#define FT3_N_REG(slize, n, reg)	\
+#define FT3_N_REG(slice, n, reg)	\
 	(offs[slice].ft3_slot_base + FT3_SLOT_SIZE * (n) + (reg))
 
 /* offsets from rx_class n's base */
@@ -73,6 +73,9 @@ enum ft1_cfg_type {
 
 #define RX_CLASS_N_REG(slice, n, reg)	\
 	(offs[slice].rx_class_base + RX_CLASS_EN_SIZE * (n) + (reg))
+
+#define RX_CLASS_OR_REG(slice, n, reg)	\
+	(offs[slice].rx_class_or_base + RX_CLASS_EN_SIZE * (n) + (reg))
 
 /* RX Class Gates */
 #define RX_CLASS_GATES_SIZE	0x4	/* bytes */
@@ -133,6 +136,7 @@ struct miig_rt_offsets {
 	u32 ft3_p_base;
 	u32 ft_rx_ptr;
 	u32 rx_class_base;
+	u32 rx_class_or_base;
 	u32 rx_class_cfg1;
 	u32 rx_class_cfg2;
 	u32 rx_class_gates_base;
@@ -161,6 +165,7 @@ static const struct miig_rt_offsets offs[] = {
 		0x308,
 		0x408,
 		0x40c,
+		0x410,
 		0x48c,
 		0x490,
 		0x494,
@@ -186,6 +191,7 @@ static const struct miig_rt_offsets offs[] = {
 		0x8d4,
 		0x9d4,
 		0x9d8,
+		0x9dc,
 		0xa58,
 		0xa5c,
 		0xa60,
@@ -467,3 +473,51 @@ void icssg_ft1_set_mac_addr(struct regmap *miig_rt, int slice, u8 *mac_addr)
 	rx_class_ft1_cfg_set_type(miig_rt, slice, 0, FT1_CFG_TYPE_EQ);
 }
 EXPORT_SYMBOL_GPL(icssg_ft1_set_mac_addr);
+
+/**
+ * icssg_ft3_hsr_configurations - Configure filter table for HSR protocol frames
+ * @miig_rt: Pointer to the MII-G register map
+ * @slice: ICSSG slice number (0 or 1)
+ *
+ * Configure filter table 3 (FT3) for HSR protocol frame detection. This function
+ * sets up detection of HSR tagged frames by checking for the HSR EtherType (0x88F7).
+ *
+ * Note: This function must be called for both slices to properly configure HSR.
+ */
+void icssg_ft3_hsr_configurations(struct regmap *miig_rt, int slice)
+{
+	/* Offset into the frame where HSR EtherType appears
+	 * 12th byte (6B DA + 6B SA)
+	 */
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 0), 0x12);
+	/* Clear other config fields */
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 4), 0x0);
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 8), 0x0);
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 12), 0x0);
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 16), 0x0);
+	/* Enable checking for frames with or without VLAN tag (mode: 0x1) */
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 20), 0x1);
+	/* Set EtherType for HSR frame = 0x88F7 (stored as little-endian 0xF788) */
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 24), 0x00F788U);
+	/* Mask to check only the EtherType bytes */
+	regmap_write(miig_rt, FT3_N_REG(slice, 14, 28), 0xFFFF0000U);
+
+	/* Disable host duplicate discard for supervision packets using classifier 11 */
+	regmap_write(miig_rt, RX_CLASS_N_REG(slice, 11, 0), 0x0);
+	/* Set HSR flag in OR register for this traffic class (0x4000) */
+	regmap_write(miig_rt, RX_CLASS_OR_REG(slice, 11, 0), 0x4000);
+	/* Set gate flags (0x50) to control frame handling */
+	regmap_write(miig_rt, RX_CLASS_GATES_N_REG(slice, 11), 0x50);
+
+	/* Disable host duplicate discard for supervision packets using classifier 10 */
+	regmap_write(miig_rt, RX_CLASS_N_REG(slice, 10, 0), 0x0);
+	/* The existing filter configuration (0x200) for supervision frames already handles
+	 * duplicate frame detection. We're extending this duplicate detection to PTP frames
+	 * using the same classifier. Key difference: while HSR tags are removed from
+	 * supervision frames, they must be preserved for PTP frames. PTP frame handling
+	 * uses a separate filter and classifier configuration.
+	 */
+	regmap_write(miig_rt, RX_CLASS_OR_REG(slice, 10, 0), 0x4200);
+	regmap_write(miig_rt, RX_CLASS_GATES_N_REG(slice, 10), 0x50);
+}
+EXPORT_SYMBOL_GPL(icssg_ft3_hsr_configurations);
