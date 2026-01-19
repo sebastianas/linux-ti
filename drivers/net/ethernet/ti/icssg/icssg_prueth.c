@@ -614,10 +614,7 @@ static int icssg_prueth_del_mcast(struct net_device *ndev, const u8 *addr)
 static void icssg_prueth_hsr_fdb_add_del(struct prueth_emac *emac,
 					 const u8 *addr, u8 vid, bool add)
 {
-	icssg_fdb_add_del(emac, addr, vid,
-			  ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
-			  ICSSG_FDB_ENTRY_P1_MEMBERSHIP |
-			  ICSSG_FDB_ENTRY_P2_MEMBERSHIP |
+	icssg_fdb_add_del(emac, addr, vid, ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
 			  ICSSG_FDB_ENTRY_BLOCK, add);
 
 	if (add)
