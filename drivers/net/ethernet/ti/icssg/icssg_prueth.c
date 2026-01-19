@@ -611,14 +611,25 @@ static int icssg_prueth_del_mcast(struct net_device *ndev, const u8 *addr)
 	return 0;
 }
 
+/**
+ * icssg_prueth_hsr_fdb_add_del - Add or delete FDB entry for HSR
+ * @emac: EMAC data structure
+ * @addr: MAC address to add/delete
+ * @vid: VLAN ID
+ * @add: true to add, false to delete entry
+ * @port_mask: Port membership mask calculated from current port and existing FDB
+ *
+ * Manages FDB entries for HSR protocol handling, preserving port memberships
+ * across add/delete operations.
+ */
 static void icssg_prueth_hsr_fdb_add_del(struct prueth_emac *emac,
-					 const u8 *addr, u8 vid, bool add)
+					 const u8 *addr, u8 vid, bool add,
+					 int port_mask)
 {
-	icssg_fdb_add_del(emac, addr, vid,
-			  ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
-			  ICSSG_FDB_ENTRY_P1_MEMBERSHIP |
-			  ICSSG_FDB_ENTRY_P2_MEMBERSHIP |
+
+	icssg_fdb_add_del(emac, addr, vid, port_mask |
 			  ICSSG_FDB_ENTRY_BLOCK, add);
+
 
 	if (add)
 		icssg_vtbl_modify(emac, vid, BIT(emac->port_id),
@@ -629,6 +640,7 @@ static int icssg_prueth_hsr_add_mcast(struct net_device *ndev, const u8 *addr)
 {
 	struct net_device *real_dev;
 	struct prueth_emac *emac;
+	int port_mask;
 	u8 vlan_id, i;
 
 	vlan_id = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : PRUETH_DFLT_VLAN_HSR;
@@ -639,12 +651,19 @@ static int icssg_prueth_hsr_add_mcast(struct net_device *ndev, const u8 *addr)
 			emac = netdev_priv(hsr_get_port_ndev(real_dev, i));
 			if (!emac)
 				return -EINVAL;
-			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
-						     true);
+			port_mask = ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
+				    BIT(emac->port_id) |
+				    icssg_fdb_lookup(emac, addr, vlan_id);
+			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, true,
+						     port_mask);
 		}
 	} else {
 		emac = netdev_priv(real_dev);
-		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, true);
+		port_mask = ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
+			    BIT(emac->port_id) |
+			    icssg_fdb_lookup(emac, addr, vlan_id);
+		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, true,
+					     port_mask);
 	}
 
 	return 0;
@@ -654,6 +673,8 @@ static int icssg_prueth_hsr_del_mcast(struct net_device *ndev, const u8 *addr)
 {
 	struct net_device *real_dev;
 	struct prueth_emac *emac;
+	int other_port_mask;
+	int port_mask;
 	u8 vlan_id, i;
 
 	vlan_id = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : PRUETH_DFLT_VLAN_HSR;
@@ -664,12 +685,38 @@ static int icssg_prueth_hsr_del_mcast(struct net_device *ndev, const u8 *addr)
 			emac = netdev_priv(hsr_get_port_ndev(real_dev, i));
 			if (!emac)
 				return -EINVAL;
-			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
-						     false);
+			/* First calculate our port mask (P0 + current port) */
+			port_mask = ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
+				    BIT(emac->port_id);
+			/* Find other ports that might be using this entry by XORing
+			 * our port mask with the existing FDB entry's port mask
+			 */
+			other_port_mask = (port_mask | ICSSG_FDB_ENTRY_BLOCK) ^
+					  icssg_fdb_lookup(emac, addr, vlan_id);
+			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, false,
+						     port_mask);
+			if (other_port_mask)
+				icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
+							     true,
+							     other_port_mask |
+							     ICSSG_FDB_ENTRY_P0_MEMBERSHIP);
 		}
 	} else {
 		emac = netdev_priv(real_dev);
-		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, false);
+		/* First calculate our port mask (P0 + current port) */
+		port_mask = ICSSG_FDB_ENTRY_P0_MEMBERSHIP | BIT(emac->port_id);
+		/* Find other ports that might be using this entry by XORing
+		 * our port mask with the existing FDB entry's port mask
+		 */
+		other_port_mask = (port_mask | ICSSG_FDB_ENTRY_BLOCK) ^
+				  icssg_fdb_lookup(emac, addr, vlan_id);
+
+		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, false,
+					     port_mask);
+		if (other_port_mask)
+			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
+						     true, other_port_mask |
+						     ICSSG_FDB_ENTRY_P0_MEMBERSHIP);
 	}
 
 	return 0;
