@@ -627,9 +627,12 @@ static void icssg_prueth_hsr_fdb_add_del(struct prueth_emac *emac,
 					 int port_mask)
 {
 
-	icssg_fdb_add_del(emac, addr, vid, port_mask |
-			  ICSSG_FDB_ENTRY_BLOCK, add);
+//	icssg_fdb_add_del(emac, addr, vid, port_mask |
+//			  ICSSG_FDB_ENTRY_BLOCK, add);
 
+	icssg_fdb_add_del(emac, addr, vid,
+			  ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
+			  ICSSG_FDB_ENTRY_BLOCK, add);
 
 	if (add)
 		icssg_vtbl_modify(emac, vid, BIT(emac->port_id),
