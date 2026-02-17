@@ -611,15 +611,103 @@ static int icssg_prueth_del_mcast(struct net_device *ndev, const u8 *addr)
 	return 0;
 }
 
-static void icssg_prueth_hsr_fdb_add_del(struct prueth_emac *emac,
-					 const u8 *addr, u8 vid, bool add)
+/**
+ * icssg_is_addr_synced - Check if address is synced from HSR master
+ * @ndev: network device
+ * @addr: multicast MAC address
+ *
+ * Checks if the address is synced from HSR master (hsr0) via
+ * dev_mc_sync_multiple() or added directly to the slave port.
+ *
+ * Return: true if synced from HSR master, false if added directly
+ */
+static bool icssg_is_addr_synced(struct net_device *ndev, const u8 *addr)
 {
-	icssg_fdb_add_del(emac, addr, vid, ICSSG_FDB_ENTRY_P0_MEMBERSHIP |
-			  ICSSG_FDB_ENTRY_BLOCK, add);
+	struct netdev_hw_addr *ha;
+	bool is_synced = false;
 
-	if (add)
-		icssg_vtbl_modify(emac, vid, BIT(emac->port_id),
-				  BIT(emac->port_id), add);
+	netif_addr_lock_bh(ndev);
+	netdev_for_each_mc_addr(ha, ndev) {
+		if (ether_addr_equal(ha->addr, addr)) {
+			is_synced = ha->synced;
+			break;
+		}
+	}
+	netif_addr_unlock_bh(ndev);
+
+	return is_synced;
+}
+
+/**
+ * icssg_hsr_fdb_update - Update FDB and VLAN table for HSR multicast
+ * @emac: PRUETH EMAC private data
+ * @addr: multicast MAC address
+ * @vid: VLAN ID
+ * @port_membership: port membership bitmap (P0=0x1, P1=0x2, P2=0x4)
+ * @add: true to add entry, false to delete
+ *
+ * Updates both FDB and VLAN table entries for the given address.
+ */
+static void icssg_hsr_fdb_update(struct prueth_emac *emac, const u8 *addr,
+				 u8 vid, u8 port_membership, bool add)
+{
+	icssg_fdb_add_del(emac, addr, vid, port_membership, add);
+	icssg_vtbl_modify(emac, vid, BIT(emac->port_id),
+			  BIT(emac->port_id), add);
+}
+
+/**
+ * icssg_prueth_hsr_fdb_add_del - Manage FDB port membership for HSR multicast
+ * @emac: PRUETH EMAC private data
+ * @addr: multicast MAC address
+ * @vid: VLAN ID
+ * @is_synced: true if synced from HSR master, false if added directly
+ * @add: true to add/update, false to remove
+ *
+ * Manages FDB port membership bits (P0/P1/P2) for multicast addresses.
+ * On add: accumulates membership with existing ports.
+ * On delete: removes only the specific port, cleans up orphaned P0 if needed.
+ */
+static void icssg_prueth_hsr_fdb_add_del(struct prueth_emac *emac,
+					 const u8 *addr, u8 vid,
+					 bool is_synced, bool add)
+{
+	u8 port_membership;
+	int existing_membership, other_port_membership;
+
+	port_membership = is_synced ? ICSSG_FDB_ENTRY_P0_MEMBERSHIP :
+				      BIT(emac->port_id);
+	existing_membership = icssg_fdb_lookup(emac, addr, vid);
+
+	if (add) {
+		/* Accumulate with existing membership */
+		port_membership |= existing_membership;
+
+		netdev_dbg(emac->ndev,
+			   "FDB add %pM: P%d%s -> membership 0x%x\n",
+			   addr, emac->port_id, is_synced ? "+P0" : "",
+			   port_membership);
+
+		icssg_hsr_fdb_update(emac, addr, vid, port_membership, true);
+	} else {
+		other_port_membership = existing_membership & ~port_membership;
+
+		/* Clean up orphaned P0 if HSR was already removed */
+		if (!is_synced &&
+		    (existing_membership & ICSSG_FDB_ENTRY_P0_MEMBERSHIP))
+			other_port_membership &=
+				~ICSSG_FDB_ENTRY_P0_MEMBERSHIP;
+
+		netdev_dbg(emac->ndev,
+			   "FDB del %pM: 0x%x -> 0x%x\n",
+			   addr, existing_membership, other_port_membership);
+
+		icssg_hsr_fdb_update(emac, addr, vid, port_membership, false);
+
+		if (other_port_membership)
+			icssg_hsr_fdb_update(emac, addr, vid,
+					     other_port_membership, true);
+	}
 }
 
 static int icssg_prueth_hsr_add_mcast(struct net_device *ndev, const u8 *addr)
@@ -627,21 +715,27 @@ static int icssg_prueth_hsr_add_mcast(struct net_device *ndev, const u8 *addr)
 	struct net_device *real_dev;
 	struct prueth_emac *emac;
 	u8 vlan_id, i;
+	bool is_synced;
 
 	vlan_id = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : PRUETH_DFLT_VLAN_HSR;
 	real_dev = is_vlan_dev(ndev) ? vlan_dev_real_dev(ndev) : ndev;
+
+	/* Check if this address is synced from HSR master */
+	is_synced = icssg_is_addr_synced(ndev, addr);
 
 	if (is_hsr_master(real_dev)) {
 		for (i = HSR_PT_SLAVE_A; i < HSR_PT_INTERLINK; i++) {
 			emac = netdev_priv(hsr_get_port_ndev(real_dev, i));
 			if (!emac)
 				return -EINVAL;
+
 			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
-						     true);
+						     is_synced, true);
 		}
 	} else {
 		emac = netdev_priv(real_dev);
-		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, true);
+		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
+					     is_synced, true);
 	}
 
 	return 0;
@@ -652,21 +746,27 @@ static int icssg_prueth_hsr_del_mcast(struct net_device *ndev, const u8 *addr)
 	struct net_device *real_dev;
 	struct prueth_emac *emac;
 	u8 vlan_id, i;
+	bool is_synced;
 
 	vlan_id = is_vlan_dev(ndev) ? vlan_dev_vlan_id(ndev) : PRUETH_DFLT_VLAN_HSR;
 	real_dev = is_vlan_dev(ndev) ? vlan_dev_real_dev(ndev) : ndev;
+
+	/* Check if this address was synced from HSR master */
+	is_synced = icssg_is_addr_synced(ndev, addr);
 
 	if (is_hsr_master(real_dev)) {
 		for (i = HSR_PT_SLAVE_A; i < HSR_PT_INTERLINK; i++) {
 			emac = netdev_priv(hsr_get_port_ndev(real_dev, i));
 			if (!emac)
 				return -EINVAL;
+
 			icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
-						     false);
+						     is_synced, false);
 		}
 	} else {
 		emac = netdev_priv(real_dev);
-		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id, false);
+		icssg_prueth_hsr_fdb_add_del(emac, addr, vlan_id,
+					     is_synced, false);
 	}
 
 	return 0;
@@ -943,8 +1043,53 @@ static void emac_ndo_set_rx_mode_work(struct work_struct *work)
 	}
 
 	if (emac->prueth->is_hsr_offload_mode) {
+		struct netdev_hw_addr *ha;
+		u8 vlan_id = PRUETH_DFLT_VLAN_HSR;
+		u8 port_membership;
+		int existing_membership;
+
+		/* Track basic add/delete via callbacks */
 		__dev_mc_sync(ndev, icssg_prueth_hsr_add_mcast,
 			      icssg_prueth_hsr_del_mcast);
+
+		/* Handle overlapping memberships: When the same address
+		 * is added from multiple paths (hsr0 + eth1), kernel
+		 * increments refcount without triggering callbacks.
+		 * Manually check refcount to detect:
+		 * - refcount=2 + synced: HSR only, membership = P0
+		 * - refcount>=3 + synced: HSR + direct, membership = P0|Px
+		 * - !synced but P0 set: HSR removed, clean up orphaned P0
+		 */
+		netif_addr_lock_bh(ndev);
+		netdev_for_each_mc_addr(ha, ndev) {
+			existing_membership = icssg_fdb_lookup(emac, ha->addr,
+							       vlan_id);
+
+			port_membership = existing_membership;
+			if (ha->synced) {
+				port_membership |=
+					ICSSG_FDB_ENTRY_P0_MEMBERSHIP;
+				if (ha->refcount >= 3)
+					port_membership |= BIT(emac->port_id);
+				else
+					port_membership &= ~BIT(emac->port_id);
+			} else if (existing_membership &
+				   ICSSG_FDB_ENTRY_P0_MEMBERSHIP) {
+				port_membership &=
+					~ICSSG_FDB_ENTRY_P0_MEMBERSHIP;
+			}
+
+			if (existing_membership != port_membership) {
+				netdev_dbg(ndev, "Update %pM: 0x%x -> 0x%x\n",
+					   ha->addr, existing_membership,
+					   port_membership);
+
+				icssg_hsr_fdb_update(emac, ha->addr, vlan_id,
+						     port_membership, true);
+			}
+		}
+		netif_addr_unlock_bh(ndev);
+
 		if (rtnl_trylock()) {
 			vlan_for_each(emac->prueth->hsr_dev,
 				      icssg_update_vlan_mcast, emac);
