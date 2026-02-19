@@ -475,21 +475,30 @@ void icssg_ft1_set_mac_addr(struct regmap *miig_rt, int slice, u8 *mac_addr)
 EXPORT_SYMBOL_GPL(icssg_ft1_set_mac_addr);
 
 /**
- * icssg_ft3_hsr_configurations - Configure filter table for HSR protocol frames
+ * icssg_ft3_hsr_configurations - Configure filter table for HSR/PRP protocol frames
  * @miig_rt: Pointer to the MII-G register map
  * @slice: ICSSG slice number (0 or 1)
+ * @prueth: Pointer to prueth structure to determine HSR/PRP mode
  *
- * Configure filter table 3 (FT3) for HSR protocol frame detection. This function
- * sets up detection of HSR tagged frames by checking for the HSR EtherType (0x88F7).
+ * Configure filter table 3 (FT3) for HSR or PRP protocol frame detection. This function
+ * sets up detection of HSR/PRP tagged frames by checking for the PTP EtherType (0x88F7).
+ * The configuration differs based on the protocol version (HSR vs PRP) stored in
+ * prueth->hsr_prp_version.
  *
- * Note: This function must be called for both slices to properly configure HSR.
+ * Note: This function must be called for both slices to properly configure HSR/PRP.
  */
-void icssg_ft3_hsr_configurations(struct regmap *miig_rt, int slice)
+void icssg_ft3_hsr_configurations(struct regmap *miig_rt, int slice,
+				  struct prueth *prueth)
 {
-	/* Offset into the frame where HSR EtherType appears
-	 * 12th byte (6B DA + 6B SA)
+	/* Offset into the frame where EtherType appears
+	 * For HSR: 18th byte (6B DA + 6B SA + 6B HSR tag)
+	 * For PRP: 12th byte (6B DA + 6B SA) - no PRP tag offset
 	 */
-	regmap_write(miig_rt, FT3_N_REG(slice, 14, 0), 0x12);
+	if (prueth->hsr_prp_version == PRP_V1)
+		regmap_write(miig_rt, FT3_N_REG(slice, 14, 0), 0x0C);
+	else
+		regmap_write(miig_rt, FT3_N_REG(slice, 14, 0), 0x12);
+
 	/* Clear other config fields */
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 4), 0x0);
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 8), 0x0);
@@ -497,17 +506,10 @@ void icssg_ft3_hsr_configurations(struct regmap *miig_rt, int slice)
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 16), 0x0);
 	/* Enable checking for frames with or without VLAN tag (mode: 0x1) */
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 20), 0x1);
-	/* Set EtherType for HSR frame = 0x88F7 (stored as little-endian 0xF788) */
+	/* Set EtherType for PTP frame = 0x88F7 (stored as little-endian 0xF788) */
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 24), 0x00F788U);
 	/* Mask to check only the EtherType bytes */
 	regmap_write(miig_rt, FT3_N_REG(slice, 14, 28), 0xFFFF0000U);
-
-	/* Disable host duplicate discard for supervision packets using classifier 11 */
-	regmap_write(miig_rt, RX_CLASS_N_REG(slice, 11, 0), 0x0);
-	/* Set HSR flag in OR register for this traffic class (0x4000) */
-	regmap_write(miig_rt, RX_CLASS_OR_REG(slice, 11, 0), 0x4000);
-	/* Set gate flags (0x50) to control frame handling */
-	regmap_write(miig_rt, RX_CLASS_GATES_N_REG(slice, 11), 0x50);
 
 	/* Disable host duplicate discard for supervision packets using classifier 10 */
 	regmap_write(miig_rt, RX_CLASS_N_REG(slice, 10, 0), 0x0);
@@ -519,5 +521,17 @@ void icssg_ft3_hsr_configurations(struct regmap *miig_rt, int slice)
 	 */
 	regmap_write(miig_rt, RX_CLASS_OR_REG(slice, 10, 0), 0x4200);
 	regmap_write(miig_rt, RX_CLASS_GATES_N_REG(slice, 10), 0x50);
+
+	/* HSR uses classifier 11 for special tag preservation
+	 * PRP doesn't need classifier 11 as tags are always removed
+	 */
+	if (prueth->hsr_prp_version != PRP_V1) {
+		/* Disable host duplicate discard for supervision packets using classifier 11 */
+		regmap_write(miig_rt, RX_CLASS_N_REG(slice, 11, 0), 0x0);
+		/* Set HSR flag in OR register for this traffic class (0x4000) */
+		regmap_write(miig_rt, RX_CLASS_OR_REG(slice, 11, 0), 0x4000);
+		/* Set gate flags (0x50) to control frame handling */
+		regmap_write(miig_rt, RX_CLASS_GATES_N_REG(slice, 11), 0x50);
+	}
 }
 EXPORT_SYMBOL_GPL(icssg_ft3_hsr_configurations);
