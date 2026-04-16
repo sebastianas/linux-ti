@@ -914,11 +914,24 @@ enum netdev_tx icssg_ndo_start_xmit(struct sk_buff *skb, struct net_device *ndev
 		bool has_header;
 
 		hsr_skb_get_header_port(skb, &has_header, &has_port);
-		if (ndev->features & NETIF_F_HW_HSR_DUP && !has_port)
-			dst_tag_id = PRUETH_UNDIRECTED_PKT_DST_TAG;
 
-		if (ndev->features & NETIF_F_HW_HSR_TAG_INS && !has_header)
-			epib[1] |= PRUETH_UNDIRECTED_PKT_TAG_INS;
+		/* PTP packets.
+		 * For HSR network, has_port is always set, has_header is
+		 * optionaly set and needs to be considered.
+		 * For PRP networks neither is set, neither must be done (the
+		 * specified port, no PRP trailer.
+		 */
+		if (has_port) {
+			if (ndev->features & NETIF_F_HW_HSR_TAG_INS && !has_header)
+				epib[1] |= PRUETH_UNDIRECTED_PKT_TAG_INS;
+
+		} else if (eth_hdr(skb)->h_proto != htons(ETH_P_1588)) {
+			if (ndev->features & NETIF_F_HW_HSR_DUP)
+				dst_tag_id = PRUETH_UNDIRECTED_PKT_DST_TAG;
+
+			if (ndev->features & NETIF_F_HW_HSR_TAG_INS)
+				epib[1] |= PRUETH_UNDIRECTED_PKT_TAG_INS;
+		}
 	}
 
 	cppi5_desc_set_tags_ids(&first_desc->hdr, 0, dst_tag_id);
