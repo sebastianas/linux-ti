@@ -914,11 +914,23 @@ enum netdev_tx icssg_ndo_start_xmit(struct sk_buff *skb, struct net_device *ndev
 		bool has_header;
 
 		hsr_skb_get_header_port(skb, &has_header, &has_port);
-		if (ndev->features & NETIF_F_HW_HSR_DUP && !has_port)
-			dst_tag_id = PRUETH_UNDIRECTED_PKT_DST_TAG;
 
-		if (ndev->features & NETIF_F_HW_HSR_TAG_INS && !has_header)
-			epib[1] |= PRUETH_UNDIRECTED_PKT_TAG_INS;
+		/* If a port has been specified then we assume it is HSR and the
+		 * packet got there via the HSR stack.
+		 * If it is missing and the type is ETH_P_1588 then we assume it
+		 * is PRP on the interface (bypassing HSR stack) and does wish a
+		 * header and be sent on both ports.
+		 * The exception is HSR which wishes system's HSR tag to be
+		 * inserted and therefore has the same eth protocol.
+		 */
+		if (has_port && eth_hdr(skb)->h_proto != htons(ETH_P_1588)) {
+
+			if (ndev->features & NETIF_F_HW_HSR_DUP && !has_port)
+				dst_tag_id = PRUETH_UNDIRECTED_PKT_DST_TAG;
+
+			if (ndev->features & NETIF_F_HW_HSR_TAG_INS && !has_header)
+				epib[1] |= PRUETH_UNDIRECTED_PKT_TAG_INS;
+		}
 	}
 
 	cppi5_desc_set_tags_ids(&first_desc->hdr, 0, dst_tag_id);
