@@ -1124,7 +1124,7 @@ static void icssg_hsr_handle_multicast_sync(struct prueth_emac *emac)
 		 * (which can sleep), so defer that until after unlock.
 		 * Save synced/refcount to reproduce original logic.
 		 */
-		update = kmalloc_obj(*update, GFP_ATOMIC);
+		update = kmalloc(sizeof(*update), GFP_ATOMIC);
 		if (!update)
 			continue;
 
